@@ -1,5 +1,6 @@
-# System macOS
+# System macOS / ustawienia IDE
 .DS_Store
+.vscode/
 
 # Materiały z zajęć (nie zaśmiecają publicznego repozytorium)
 *.pdf
