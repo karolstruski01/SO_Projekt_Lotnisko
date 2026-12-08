@@ -1,0 +1,195 @@
+/**
+ * Proces główny: lotnisko
+ *
+ * Odpowiada za:
+ *  1. Wczytanie i walidację parametrów uruchomieniowych symulacji (Config).
+ *  2. Utworzenie i inicjalizację zasobów IPC System V z minimalnymi prawami 0600:
+ *     - segment pamięci dzielonej (SharedState),
+ *     - zbiór 5 semaforów (SEM_SHM, SEM_LOG, SEM_PAS, SEM_STANOWISKA, SEM_LIMIT_PROC),
+ *     - 4 kolejki komunikatów (żądania do wieży, odpowiedzi wieży, obsługa naziemna, pasażerowie).
+ *  3. (Kolejny etap) Uruchomienie procesów potomnych przez fork() + execl() i nadzór przez waitpid().
+ *  4. Gwarantowane posprzątanie wszystkich zasobów IPC po zakończeniu lub przerwaniu (SIGINT/SIGTERM).
+ */
+
+#include "config.hpp"
+#include "ipc_common.hpp"
+#include "ipc_helpers.hpp"
+
+#include <cerrno>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <sys/ipc.h>
+#include <sys/msg.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
+#include <unistd.h>
+
+namespace {
+
+// Globalne uchwyty zasobów IPC (-1 / nullptr oznacza, że zasób nie jest aktywny)
+int g_shmid = -1;
+int g_semid = -1;
+int g_msg_zadania = -1;
+int g_msg_odp = -1;
+int g_msg_obsluga = -1;
+int g_msg_pasazer = -1;
+SharedState* g_stan = nullptr;
+
+// Flaga ustawiana asynchronicznie w handlerze SIGINT / SIGTERM
+volatile sig_atomic_t g_przerwano = 0;
+
+void obsluga_sygnalu_zakonczenia(int /*sig*/) {
+    g_przerwano = 1;
+}
+
+// Tworzy kolejkę komunikatów System V dla podanego znaku projektowego z prawami 0600
+int utworz_kolejke(int proj_id, const char* nazwa) {
+    key_t klucz = ftok(FTOK_PATH, proj_id);
+    if (klucz == -1) {
+        zglos_blad("ftok (kolejka)");
+    }
+    int msgid = msgget(klucz, IPC_CREAT | 0600);
+    if (msgid == -1) {
+        zglos_blad(nazwa);
+    }
+    return msgid;
+}
+
+// Bezpiecznie odłącza pamięć dzieloną i usuwa z jądra wszystkie utworzone struktury IPC (IPC_RMID).
+// Wielokrotne wywołanie jest bezpieczne dzięki zerowaniu identyfikatorów na -1.
+void posprzataj_ipc() {
+    if (g_stan != nullptr) {
+        odlacz_shm(g_stan);
+        g_stan = nullptr;
+    }
+
+    if (g_shmid != -1) {
+        if (shmctl(g_shmid, IPC_RMID, nullptr) == -1) {
+            std::perror("shmctl IPC_RMID");
+        }
+        g_shmid = -1;
+    }
+
+    if (g_semid != -1) {
+        if (semctl(g_semid, 0, IPC_RMID) == -1) {
+            std::perror("semctl IPC_RMID");
+        }
+        g_semid = -1;
+    }
+
+    int* kolejki[] = {&g_msg_zadania, &g_msg_odp, &g_msg_obsluga, &g_msg_pasazer};
+    for (int* q : kolejki) {
+        if (*q != -1) {
+            if (msgctl(*q, IPC_RMID, nullptr) == -1) {
+                std::perror("msgctl IPC_RMID");
+            }
+            *q = -1;
+        }
+    }
+}
+
+} // namespace
+
+int main(int argc, char* argv[]) {
+    // 1. Wczytanie i walidacja parametrów startowych podanych przez użytkownika
+    Config cfg;
+    if (!wczytaj_konfiguracje(argc, argv, cfg)) {
+        return 1;
+    }
+    wypisz_konfiguracje(cfg);
+
+    // 2. Rejestracja obsługi SIGINT (Ctrl+C) oraz SIGTERM przez sigaction(),
+    //    aby w razie przerwania symulacji bezpiecznie posprzątać zasoby IPC
+    struct sigaction sa{};
+    sa.sa_handler = obsluga_sygnalu_zakonczenia;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+
+    if (sigaction(SIGINT, &sa, nullptr) == -1) {
+        std::perror("sigaction SIGINT");
+        return 1;
+    }
+    if (sigaction(SIGTERM, &sa, nullptr) == -1) {
+        std::perror("sigaction SIGTERM");
+        return 1;
+    }
+
+    try {
+        // 3. Utworzenie i dołączenie segmentu pamięci dzielonej (SharedState, prawa 0600)
+        key_t klucz_shm = ftok(FTOK_PATH, PROJ_SHM);
+        if (klucz_shm == -1) {
+            zglos_blad("ftok shm");
+        }
+        g_shmid = shmget(klucz_shm, sizeof(SharedState), IPC_CREAT | 0600);
+        if (g_shmid == -1) {
+            zglos_blad("shmget");
+        }
+        g_stan = dolacz_shm(g_shmid);
+
+        // 4. Utworzenie zbioru 5 semaforów System V i ustawienie ich wartości początkowych
+        key_t klucz_sem = ftok(FTOK_PATH, PROJ_SEM);
+        if (klucz_sem == -1) {
+            zglos_blad("ftok sem");
+        }
+        g_semid = semget(klucz_sem, SEM_COUNT, IPC_CREAT | 0600);
+        if (g_semid == -1) {
+            zglos_blad("semget");
+        }
+
+        const int wartosci_sem[SEM_COUNT] = {
+            1,                    // SEM_SHM        (mutex pamięci dzielonej)
+            1,                    // SEM_LOG        (mutex pliku logów i terminala)
+            1,                    // SEM_PAS        (mutex wyłączności pasa startowego)
+            cfg.liczba_stanowisk, // SEM_STANOWISKA (liczba wolnych stanowisk na płycie)
+            cfg.max_procesow      // SEM_LIMIT_PROC (limit jednoczesnych procesów)
+        };
+        for (int i = 0; i < SEM_COUNT; ++i) {
+            union semun arg{};
+            arg.val = wartosci_sem[i];
+            if (semctl(g_semid, i, SETVAL, arg) == -1) {
+                zglos_blad("semctl SETVAL");
+            }
+        }
+
+        // 5. Utworzenie 4 kolejek komunikatów System V (prawa 0600)
+        g_msg_zadania = utworz_kolejke(PROJ_MSG_ZADANIA, "msgget zadania");
+        g_msg_odp     = utworz_kolejke(PROJ_MSG_ODP,     "msgget odpowiedzi");
+        g_msg_obsluga = utworz_kolejke(PROJ_MSG_OBSLUGA, "msgget obsluga");
+        g_msg_pasazer = utworz_kolejke(PROJ_MSG_PASAZER, "msgget pasazer");
+
+        // 6. Inicjalizacja początkowego stanu lotniska w pamięci dzielonej
+        std::memset(g_stan, 0, sizeof(SharedState));
+        g_stan->cfg = cfg;
+        g_stan->czas_startu_ms = aktualny_czas_ms();
+        g_stan->pid_lotnisko = getpid();
+        g_stan->symulacja_aktywna = true;
+        // Ustawienie czasu ostatniej operacji na -2 min pozwala pierwszemu samolotowi
+        // wylądować od razu w minucie 0 bez sztucznego opóźnienia
+        g_stan->ostatnia_operacja_min = -MIN_ODSTEP_PASA_MIN;
+
+        // 7. Usunięcie starego pliku raportu z poprzedniego uruchomienia (brak pliku ENOENT to nie błąd)
+        if (unlink(LOG_FILE_PATH) == -1 && errno != ENOENT) {
+            std::perror("unlink log");
+        }
+
+        zapisz_log(g_semid, g_stan, "LOTNISKO",
+                   "Zasoby IPC utworzone poprawnie. Start symulacji (szkielet).",
+                   KOLOR_SUKCES);
+
+        // Pauza testowa (w kolejnym kroku w tym miejscu uruchamiamy procesy potomne przez fork+execl)
+        spij_ms_bez_busy(500);
+
+        zapisz_log(g_semid, g_stan, "LOTNISKO",
+                   "Zamykanie symulacji i sprzatanie zasobow IPC.",
+                   KOLOR_INFO);
+    } catch (const BladSystemowy& e) {
+        std::cerr << "[BLAD KRYTYCZNY] " << e.what() << "\n";
+        posprzataj_ipc();
+        return 1;
+    }
+
+    posprzataj_ipc();
+    return 0;
+}

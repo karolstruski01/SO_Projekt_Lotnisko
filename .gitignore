@@ -1,6 +1,7 @@
 # System macOS / ustawienia IDE
 .DS_Store
 .vscode/
+compile_flags.txt
 
 # Materiały z zajęć (nie zaśmiecają publicznego repozytorium)
 *.pdf
