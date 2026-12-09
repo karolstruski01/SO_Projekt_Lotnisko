@@ -8,7 +8,7 @@ HEADERS = include/config.hpp include/ipc_common.hpp include/ipc_helpers.hpp
 
 # Kolejne procesy będziemy tu dopisywać po kolei w Etapie 6:
 # lotnisko kontroler przyloty samolot obsluga_naziemna pasazer zarzadca
-TARGETS = lotnisko
+TARGETS = lotnisko kontroler
 
 .PHONY: all clean
 
@@ -25,6 +25,9 @@ $(BUILD_DIR)/ipc_helpers.o: src/ipc_helpers.cpp $(HEADERS) | $(BUILD_DIR)
 
 lotnisko: src/lotnisko.cpp $(COMMON_OBJS) $(HEADERS)
 	$(CXX) $(CXXFLAGS) src/lotnisko.cpp $(COMMON_OBJS) -o $@
+
+kontroler: src/kontroler.cpp $(COMMON_OBJS) $(HEADERS)
+	$(CXX) $(CXXFLAGS) src/kontroler.cpp $(COMMON_OBJS) -o $@
 
 clean:
 	rm -rf $(BUILD_DIR) $(TARGETS) raport_lotnisko.log
