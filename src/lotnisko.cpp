@@ -200,32 +200,54 @@ int main(int argc, char *argv[]) {
     }
 
     zapisz_log(g_semid, g_stan, "LOTNISKO",
-               "Zasoby IPC utworzone poprawnie. Uruchamiam proces kontroler...",
+               "Zasoby IPC utworzone poprawnie. Uruchamiam procesy kontroler i przyloty...",
                KOLOR_SUKCES);
 
-    // 8. Uruchomienie procesu Wieży Kontroli Lotów przez fork() + execl()
+    // 8. Uruchomienie procesów głównych przez fork() + execl()
     pid_t pid_kontroler = uruchom_proces("./kontroler", "kontroler");
+    pid_t pid_przyloty = uruchom_proces("./przyloty", "przyloty");
     if (sem_zajmij(g_semid, SEM_SHM)) {
       g_stan->pid_kontroler = pid_kontroler;
+      g_stan->pid_przyloty = pid_przyloty;
       sem_zwolnij(g_semid, SEM_SHM);
     }
 
-    // Krótki test komunikacji sygnałowej z kontrolerem (docelowo przejmie to zarzadca)
-    spij_ms_bez_busy(200);
-    if (kill(pid_kontroler, SIGUSR1) == -1) std::perror("kill SIGUSR1");
-    spij_ms_bez_busy(200);
-    if (kill(pid_kontroler, SIGUSR2) == -1) std::perror("kill SIGUSR2");
-    spij_ms_bez_busy(200);
-    if (kill(pid_kontroler, SIGTERM) == -1) std::perror("kill SIGTERM");
-
-    // 9. Odbiór statusu zakończenia kontrolera przez waitpid() (brak procesów zombie)
+    // 9. Oczekiwanie na zakończenie generatora przylotów (a tym samym wszystkich samolotów).
+    //    Jeśli użytkownik naciśnie Ctrl+C (g_przerwano), propagujemy SIGTERM do procesów potomnych.
     int status = 0;
+    while (waitpid(pid_przyloty, &status, 0) == -1) {
+      if (errno == EINTR) {
+        if (g_przerwano) {
+          kill(pid_przyloty, SIGTERM);
+          kill(pid_kontroler, SIGTERM);
+        }
+        continue;
+      }
+      std::perror("waitpid przyloty");
+      break;
+    }
+
+    // 10. Wszystkie samoloty zakończyły loty -> zamykamy wieżę kontroli lotów przez SIGTERM
+    if (kill(pid_kontroler, SIGTERM) == -1 && errno != ESRCH) {
+      std::perror("kill SIGTERM kontroler");
+    }
     while (waitpid(pid_kontroler, &status, 0) == -1) {
       if (errno == EINTR) {
         continue;
       }
       std::perror("waitpid kontroler");
       break;
+    }
+
+    // 11. Podsumowanie statystyk dobowych z pamięci dzielonej
+    if (sem_zajmij(g_semid, SEM_SHM)) {
+      std::string podsumowanie =
+          "Podsumowanie doby: ladowan=" + std::to_string(g_stan->liczba_ladowan) +
+          ", startow=" + std::to_string(g_stan->liczba_startow) +
+          ", awaryjnych=" + std::to_string(g_stan->liczba_awaryjnych) +
+          ", przekierowan=" + std::to_string(g_stan->liczba_przekierowan) + ".";
+      sem_zwolnij(g_semid, SEM_SHM);
+      zapisz_log(g_semid, g_stan, "LOTNISKO", podsumowanie, KOLOR_SYGNAL);
     }
 
     zapisz_log(g_semid, g_stan, "LOTNISKO",

@@ -14,11 +14,13 @@
 #include "ipc_common.hpp"
 #include "ipc_helpers.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <iostream>
 #include <random>
+#include <string>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -113,6 +115,65 @@ int zbierz_zakonczone_dzieci() {
     return zebrane;
 }
 
+// Zajmuje miejsce w semaforze limitu procesów (SEM_LIMIT_PROC), zwiększa licznik aktywnych
+// samolotów i uruchamia osobny program `./samolot` przez fork() + execl().
+bool uruchom_samolot(int semid, SharedState* stan, const ParametryLotu& p) {
+    zbierz_zakonczone_dzieci();
+
+    // Ochrona limitu jednoczesnych procesów bez busy waiting (Test 5)
+    if (!sem_zajmij(semid, SEM_LIMIT_PROC)) {
+        return false;
+    }
+
+    if (!sem_zajmij(semid, SEM_SHM)) {
+        sem_zwolnij(semid, SEM_LIMIT_PROC);
+        return false;
+    }
+    if (stan->lotnisko_zamkniete || !stan->symulacja_aktywna) {
+        sem_zwolnij(semid, SEM_SHM);
+        sem_zwolnij(semid, SEM_LIMIT_PROC);
+        return false;
+    }
+    stan->aktywne_samoloty++;
+    sem_zwolnij(semid, SEM_SHM);
+
+    // Argumenty dla execl() muszą być napisami (const char*)
+    std::string s_typ = std::to_string(p.typ_samolotu);
+    std::string s_strefa = std::to_string(p.strefa);
+    std::string s_awar = std::to_string(p.awaryjny);
+    std::string s_pal = std::to_string(p.paliwo_min);
+    std::string s_pas = std::to_string(p.liczba_pasazerow);
+    std::string s_rot = std::to_string(p.max_rotacji);
+
+    pid_t pid = fork();
+    if (pid == -1) {
+        std::perror("przyloty fork samolot");
+        if (sem_zajmij(semid, SEM_SHM)) {
+            if (stan->aktywne_samoloty > 0) stan->aktywne_samoloty--;
+            sem_zwolnij(semid, SEM_SHM);
+        }
+        sem_zwolnij(semid, SEM_LIMIT_PROC);
+        return false;
+    }
+
+    if (pid == 0) {
+        execl("./samolot", "samolot",
+              s_typ.c_str(), s_strefa.c_str(), s_awar.c_str(),
+              s_pal.c_str(), s_pas.c_str(), s_rot.c_str(),
+              static_cast<char*>(nullptr));
+        std::perror("execl samolot");
+        // Jeśli execl() zawiodło, oddajemy zarezerwowane zasoby przed _exit(1)
+        if (sem_zajmij(semid, SEM_SHM)) {
+            if (stan->aktywne_samoloty > 0) stan->aktywne_samoloty--;
+            sem_zwolnij(semid, SEM_SHM);
+        }
+        sem_zwolnij(semid, SEM_LIMIT_PROC);
+        _exit(1);
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -144,12 +205,63 @@ int main() {
                    "Generator przylotow uruchomiony.",
                    KOLOR_INFO);
 
-        // (W kolejnej partii: główna pętla generowania i odpalania ./samolot przez fork+execl)
+        int liczba_samolotow = stan->cfg.liczba_samolotow;
+        int skala = stan->cfg.skala_czasu_ms;
+        int czas_doby = stan->cfg.czas_symulacji_min;
+
+        // Rozkładamy przyloty na pierwsze ~2/3 doby, żeby samoloty zdążyły wykonać obsługę i start
+        int bazowy_odstep = std::max(1, (czas_doby * 2 / 3) / std::max(1, liczba_samolotow));
         std::mt19937 rng(static_cast<unsigned int>(getpid()) ^
                          static_cast<unsigned int>(aktualny_czas_ms()));
-        ParametryLotu przyklad = wylosuj_parametry_lotu(rng);
-        (void)przyklad;
-        zbierz_zakonczone_dzieci();
+
+        int wygenerowane = 0;
+        for (int i = 0; i < liczba_samolotow; ++i) {
+            if (g_koniec_generowania) {
+                break;
+            }
+
+            bool przerwij = false;
+            if (sem_zajmij(semid, SEM_SHM)) {
+                przerwij = stan->lotnisko_zamkniete || !stan->symulacja_aktywna ||
+                           oblicz_minute_symulacji(stan) >= czas_doby;
+                sem_zwolnij(semid, SEM_SHM);
+            }
+            if (przerwij) {
+                break;
+            }
+
+            ParametryLotu lot = wylosuj_parametry_lotu(rng);
+            if (!uruchom_samolot(semid, stan, lot)) {
+                break;
+            }
+            wygenerowane++;
+
+            int przerwa_min = std::uniform_int_distribution<int>(1, std::max(1, bazowy_odstep * 2))(rng);
+            spij_minuty_sym(przerwa_min, skala);
+            zbierz_zakonczone_dzieci();
+        }
+
+        zapisz_log(semid, stan, "PRZYLOTY",
+                   "Wygenerowano " + std::to_string(wygenerowane) +
+                       " samolotow. Czekam na zakonczenie wszystkich lotow...",
+                   KOLOR_INFO);
+
+        // Blokujące czekanie na zakończenie wszystkich pozostałych procesów potomnych (zero zombie!)
+        int status = 0;
+        while (true) {
+            pid_t zak = waitpid(-1, &status, 0);
+            if (zak > 0) {
+                continue;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == ECHILD) {
+                break; // Wszystkie samoloty zakończyły pracę
+            }
+            std::perror("przyloty waitpid koncowy");
+            break;
+        }
 
         zapisz_log(semid, stan, "PRZYLOTY",
                    "Generator przylotow zakonczyl prace.",
