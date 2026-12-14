@@ -8,8 +8,7 @@
 #include <sys/ipc.h>
 #include <sys/sem.h>
 
-// Na Linuksie (torus.uck.pk.edu.pl) unia semun musi być zdefiniowana przez programistę;
-// na macOS jest już zdefiniowana w <sys/sem.h>.
+
 #if defined(__linux__)
 union semun {
     int val;
