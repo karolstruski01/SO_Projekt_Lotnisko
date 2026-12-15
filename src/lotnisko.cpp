@@ -20,17 +20,20 @@
 #include "ipc_common.hpp"
 #include "ipc_helpers.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <string>
 #include <sys/ipc.h>
 #include <sys/msg.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -64,13 +67,19 @@ int utworz_kolejke(int proj_id, const char *nazwa) {
 }
 
 // Uruchamia osobny program potomny przez obowiązkowy schemat fork() + execl()
-pid_t uruchom_proces(const char *sciezka, const char *nazwa) {
+// (opcjonalny `arg1` przekazuje np. numer ekipy do `./obsluga_naziemna`)
+pid_t uruchom_proces(const char *sciezka, const char *nazwa,
+                     const char *arg1 = nullptr) {
   pid_t pid = fork();
   if (pid == -1) {
     zglos_blad("fork");
   }
   if (pid == 0) {
-    execl(sciezka, nazwa, static_cast<char *>(nullptr));
+    if (arg1 != nullptr) {
+      execl(sciezka, nazwa, arg1, static_cast<char *>(nullptr));
+    } else {
+      execl(sciezka, nazwa, static_cast<char *>(nullptr));
+    }
     std::perror("execl");
     _exit(1);
   }
@@ -199,15 +208,28 @@ int main(int argc, char *argv[]) {
       std::perror("unlink log");
     }
 
+    int liczba_ekip = std::min(4, cfg.liczba_stanowisk);
     zapisz_log(g_semid, g_stan, "LOTNISKO",
-               "Zasoby IPC utworzone poprawnie. Uruchamiam procesy kontroler i przyloty...",
+               "Zasoby IPC utworzone poprawnie. Uruchamiam kontrolera, " +
+                   std::to_string(liczba_ekip) +
+                   " ekipy obslugi naziemnej oraz generator przylotow...",
                KOLOR_SUKCES);
 
     // 8. Uruchomienie procesów głównych przez fork() + execl()
     pid_t pid_kontroler = uruchom_proces("./kontroler", "kontroler");
+
+    std::vector<pid_t> pidy_obslugi;
+    pidy_obslugi.reserve(static_cast<size_t>(liczba_ekip));
+    for (int i = 1; i <= liczba_ekip; ++i) {
+      std::string nr = std::to_string(i);
+      pidy_obslugi.push_back(
+          uruchom_proces("./obsluga_naziemna", "obsluga_naziemna", nr.c_str()));
+    }
+
     pid_t pid_przyloty = uruchom_proces("./przyloty", "przyloty");
     if (sem_zajmij(g_semid, SEM_SHM)) {
       g_stan->pid_kontroler = pid_kontroler;
+      g_stan->pid_obsluga = pidy_obslugi.front();
       g_stan->pid_przyloty = pid_przyloty;
       sem_zwolnij(g_semid, SEM_SHM);
     }
@@ -220,6 +242,9 @@ int main(int argc, char *argv[]) {
         if (g_przerwano) {
           kill(pid_przyloty, SIGTERM);
           kill(pid_kontroler, SIGTERM);
+          for (pid_t pid_ekipy : pidy_obslugi) {
+            kill(pid_ekipy, SIGTERM);
+          }
         }
         continue;
       }
@@ -227,7 +252,28 @@ int main(int argc, char *argv[]) {
       break;
     }
 
-    // 10. Wszystkie samoloty zakończyły loty -> zamykamy wieżę kontroli lotów przez SIGTERM
+    // 10. Wszystkie samoloty zakończyły loty -> oznaczamy koniec symulacji i zamykamy
+    //     ekipy obsługi naziemnej oraz wieżę kontroli lotów przez SIGTERM + waitpid()
+    if (sem_zajmij(g_semid, SEM_SHM)) {
+      g_stan->symulacja_aktywna = false;
+      sem_zwolnij(g_semid, SEM_SHM);
+    }
+
+    for (pid_t pid_ekipy : pidy_obslugi) {
+      if (kill(pid_ekipy, SIGTERM) == -1 && errno != ESRCH) {
+        std::perror("kill SIGTERM obsluga_naziemna");
+      }
+    }
+    for (pid_t pid_ekipy : pidy_obslugi) {
+      while (waitpid(pid_ekipy, &status, 0) == -1) {
+        if (errno == EINTR) {
+          continue;
+        }
+        std::perror("waitpid obsluga_naziemna");
+        break;
+      }
+    }
+
     if (kill(pid_kontroler, SIGTERM) == -1 && errno != ESRCH) {
       std::perror("kill SIGTERM kontroler");
     }

@@ -122,51 +122,61 @@ struct StraznikSamolotu {
     }
 };
 
-// Symulacja 3 faz obsługi naziemnej (turnaround) zgodnie z typem samolotu.
-// (W Kroku 6.4 w tym miejscu dodamy komunikację z procesem `obsluga_naziemna` i `pasazer`).
-void wykonaj_turnaround(int semid,
+// Zleca 3-fazową obsługę naziemną (turnaround) procesowi `obsluga_naziemna` przez kolejkę
+// PROJ_MSG_OBSLUGA (mtype = MTYPE_ZLECENIE) i czeka na potwierdzenie zwrotne (mtype = getpid()).
+bool wykonaj_turnaround(int semid,
+                        int msg_obsluga,
                         SharedState* stan,
                         int typ_samolotu,
                         int nr_stanowiska,
-                        int liczba_pasazerow,
-                        std::mt19937& rng) {
-    int skala = stan->cfg.skala_czasu_ms;
+                        int liczba_pasazerow) {
+    MsgObsluga zlec{};
+    zlec.mtype = MTYPE_ZLECENIE;
+    zlec.pid_samolotu = getpid();
+    zlec.typ_samolotu = typ_samolotu;
+    zlec.nr_stanowiska = nr_stanowiska;
+    zlec.liczba_pasazerow = liczba_pasazerow;
+    zlec.czas_turnaround_min = 0;
 
-    // Czasy zgodne z opisem zadania: wąskokadłubowe 25–60 min, szerokokadłubowe 90–180 min
-    int deboarding_min = 0;
-    int serwis_min = 0;
-    int boarding_min = 0;
-
-    if (typ_samolotu == WASKOKADLUBOWY) {
-        deboarding_min = 10;
-        serwis_min = std::uniform_int_distribution<int>(10, 25)(rng);
-        boarding_min = std::uniform_int_distribution<int>(10, 15)(rng);
-    } else {
-        deboarding_min = std::uniform_int_distribution<int>(20, 30)(rng);
-        serwis_min = std::uniform_int_distribution<int>(45, 90)(rng);
-        boarding_min = std::uniform_int_distribution<int>(25, 45)(rng);
+    {
+        std::ostringstream oss;
+        oss << "Stanowisko " << (nr_stanowiska + 1)
+            << ": zlecam obsluge naziemna (" << nazwa_typu_samolotu(typ_samolotu)
+            << ", pasazerowie=" << liczba_pasazerow << ").";
+        zapisz_log(semid, stan, "SAMOLOT", oss.str(), KOLOR_INFO);
     }
 
-    int razem_min = deboarding_min + serwis_min + boarding_min;
-    std::ostringstream oss;
-    oss << "Stanowisko " << (nr_stanowiska + 1) << ": rozpoczynam turnaround ("
-        << nazwa_typu_samolotu(typ_samolotu) << ", pasazerowie=" << liczba_pasazerow
-        << ", czas=" << razem_min << " min).";
-    zapisz_log(semid, stan, "SAMOLOT", oss.str(), KOLOR_INFO);
+    const size_t rozmiar = sizeof(MsgObsluga) - sizeof(long);
+    while (msgsnd(msg_obsluga, &zlec, rozmiar, 0) == -1) {
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno != EIDRM && errno != EINVAL) {
+            std::perror("samolot msgsnd obsluga");
+        }
+        return false;
+    }
 
-    // Faza 1: Deboarding (zasilanie, wyjście pasażerów, bagaże)
-    spij_minuty_sym(deboarding_min, skala);
-
-    // Faza 2: Serwis kabiny, tankowanie (z rezerwą dywersyjną) i przegląd walkaround
-    spij_minuty_sym(serwis_min, skala);
-
-    // Faza 3: Boarding nowych pasażerów, przygotowanie kokpitu i pushback
-    spij_minuty_sym(boarding_min, skala);
+    // Odbieramy potwierdzenie zaadresowane wyłącznie do tego samolotu (mtype = getpid() > 1)
+    MsgObsluga odp{};
+    const long moj_typ = static_cast<long>(getpid());
+    while (msgrcv(msg_obsluga, &odp, rozmiar, moj_typ, 0) == -1) {
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno != EIDRM && errno != EINVAL) {
+            std::perror("samolot msgrcv obsluga");
+        }
+        return false;
+    }
 
     zapisz_log(semid, stan, "SAMOLOT",
                "Stanowisko " + std::to_string(nr_stanowiska + 1) +
-                   ": turnaround zakonczony, gotowy do pushbacku i startu.",
+                   ": odebrano potwierdzenie obslugi (" +
+                   std::to_string(odp.czas_turnaround_min) +
+                   " min), gotowy do pushbacku i startu.",
                KOLOR_INFO);
+    return true;
 }
 
 } // namespace
@@ -210,6 +220,7 @@ int main(int argc, char* argv[]) {
         int semid = polacz_sem();
         int msg_zadania = polacz_msg(PROJ_MSG_ZADANIA);
         int msg_odp = polacz_msg(PROJ_MSG_ODP);
+        int msg_obsluga = polacz_msg(PROJ_MSG_OBSLUGA);
 
         straznik.semid = semid;
         straznik.stan = stan;
@@ -296,8 +307,11 @@ int main(int argc, char* argv[]) {
                 break;
             }
 
-            // --- FAZA 3: Obsługa naziemna (turnaround) ---
-            wykonaj_turnaround(semid, stan, typ_samolotu, nr_stanowiska, liczba_pasazerow, rng);
+            // --- FAZA 3: Obsługa naziemna (zlecenie do procesu `obsluga_naziemna`) ---
+            if (!wykonaj_turnaround(semid, msg_obsluga, stan, typ_samolotu, nr_stanowiska,
+                                    liczba_pasazerow)) {
+                break;
+            }
 
             // --- FAZA 4: Zgłoszenie startu i odlot ---
             bool wystartowal = false;
